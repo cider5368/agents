@@ -514,16 +514,31 @@ export class Agent<Env = typeof env, State = unknown> extends Server<Env> {
               const { id, method, args } = parsed;
 
               // Check if method exists and is callable
-              const methodFn = this[method as keyof this];
-              if (typeof methodFn !== "function") {
+              let descriptor: PropertyDescriptor | undefined;
+              let proto = this;
+              while (proto && proto !== Object.prototype) {
+                descriptor = Object.getOwnPropertyDescriptor(proto, method);
+                if (descriptor) {
+                  break;
+                }
+                proto = Object.getPrototypeOf(proto);
+              }
+
+              if (
+                !descriptor ||
+                descriptor.get ||
+                typeof descriptor.value !== "function"
+              ) {
                 throw new Error(`Method ${method} does not exist`);
               }
 
-              if (!this._isCallable(method)) {
+              const methodFn = descriptor.value;
+
+              if (!callableMetadata.has(methodFn)) {
                 throw new Error(`Method ${method} is not callable`);
               }
 
-              const metadata = callableMetadata.get(methodFn as Function);
+              const metadata = callableMetadata.get(methodFn);
 
               // For streaming methods, pass a StreamingResponse object
               if (metadata?.streaming) {
@@ -854,41 +869,41 @@ export class Agent<Env = typeof env, State = unknown> extends Server<Env> {
     while (proto && proto !== Object.prototype && depth < 10) {
       const methodNames = Object.getOwnPropertyNames(proto);
       for (const methodName of methodNames) {
-        // Skip if it's a private method or not a function or a getter
+        const descriptor = Object.getOwnPropertyDescriptor(proto, methodName);
+
+        // Skip if it's a private method, not a function, a getter, or a base method
         if (
+          !descriptor ||
           baseMethods.has(methodName) ||
           methodName.startsWith("_") ||
-          typeof this[methodName as keyof this] !== "function" ||
-          !!Object.getOwnPropertyDescriptor(proto, methodName)?.get
+          !!descriptor.get ||
+          typeof descriptor.value !== "function"
         ) {
           continue;
         }
+
+        const originalMethod = descriptor.value;
+
         // If the method doesn't exist in base prototypes, it's a custom method
         if (!baseMethods.has(methodName)) {
-          const descriptor = Object.getOwnPropertyDescriptor(proto, methodName);
-          if (descriptor && typeof descriptor.value === "function") {
-            // Wrap the custom method with context
+          // Wrap the custom method with context
+          const wrappedFunction = withAgentContext(
+            // biome-ignore lint/suspicious/noExplicitAny: I can't typescript
+            originalMethod as (...args: any[]) => any
+            // biome-ignore lint/suspicious/noExplicitAny: I can't typescript
+          ) as any;
 
-            const wrappedFunction = withAgentContext(
-              // biome-ignore lint/suspicious/noExplicitAny: I can't typescript
-              this[methodName as keyof this] as (...args: any[]) => any
-              // biome-ignore lint/suspicious/noExplicitAny: I can't typescript
-            ) as any;
-
-            // if the method is callable, copy the metadata from the original method
-            if (this._isCallable(methodName)) {
-              callableMetadata.set(
-                wrappedFunction,
-                callableMetadata.get(
-                  this[methodName as keyof this] as Function
-                )!
-              );
-            }
-
-            // set the wrapped function on the prototype
-            this.constructor.prototype[methodName as keyof this] =
-              wrappedFunction;
+          // if the method is callable, copy the metadata from the original method
+          if (callableMetadata.has(originalMethod)) {
+            callableMetadata.set(
+              wrappedFunction,
+              callableMetadata.get(originalMethod)!
+            );
           }
+
+          // set the wrapped function on the prototype
+          this.constructor.prototype[methodName as keyof this] =
+            wrappedFunction;
         }
       }
 
